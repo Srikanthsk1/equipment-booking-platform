@@ -1,0 +1,2 @@
+"""Equipment booking assistant."""
+

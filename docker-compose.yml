@@ -1,0 +1,115 @@
+x-app-database-environment: &app-database-environment
+  APP_DATABASE_URL: ${APP_DATABASE_URL}
+  CHECKPOINT_DATABASE_URL: ${CHECKPOINT_DATABASE_URL}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-equipment_booking}
+      POSTGRES_USER: ${POSTGRES_USER:-equipment_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+  migrate:
+    build: .
+    command: ["uv", "run", "python", "scripts/bootstrap_db.py"]
+    environment:
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL}
+      MCP_DB_USER: ${MCP_DB_USER}
+      MCP_DB_PASSWORD: ${MCP_DB_PASSWORD}
+      APP_DB_USER: ${APP_DB_USER}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+      CHECKPOINT_DATABASE_URL: ${CHECKPOINT_DATABASE_URL}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+  mcp:
+    build: .
+    command: ["uv", "run", "python", "-m", "equipment_assistant.mcp_server"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?Set MCP_AUTH_TOKEN in .env}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8000
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    build: .
+    command: ["uv", "run", "uvicorn", "equipment_assistant.api:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      <<: *app-database-environment
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?Set MCP_AUTH_TOKEN in .env}
+      MCP_SERVER_URL: http://mcp:8000/mcp
+      MODEL_PROVIDER: ${MODEL_PROVIDER:-groq}
+      MODEL_NAME: ${MODEL_NAME:-openai/gpt-oss-120b}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Kolkata}
+      MAX_CHAT_MESSAGES: ${MAX_CHAT_MESSAGES:-10}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mcp:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8081:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8001/health', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  app:
+    build: .
+    command: ["uv", "run", "streamlit", "run", "src/equipment_assistant/app.py", "--server.address=0.0.0.0"]
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      CHAT_API_URL: http://api:8001
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Kolkata}
+      APP_TITLE: ${APP_TITLE:-Equipment Booking Assistant}
+    ports:
+      - "8501:8501"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8501/_stcore/health', timeout=2).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+
