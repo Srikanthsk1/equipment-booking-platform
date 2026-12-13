@@ -1,6 +1,6 @@
 # Equipment Booking and Reservation Assistant
 
-A Python application built with **uv**, Streamlit, FastAPI, LangGraph, MCP, SQLAlchemy, and PostgreSQL. Streamlit is a UI-only container and sends chat and dashboard requests to a private FastAPI service. FastAPI runs the LangGraph agent, calls Gemini and MCP, and streams chat replies using server-sent events. A separate MCP service owns booking operations and is the only application service that reads or writes equipment and reservation records. LangGraph conversation checkpoints are stored in separate PostgreSQL checkpoint tables.
+A Python application built with **uv**, Streamlit, FastAPI, LangGraph, MCP, SQLAlchemy, and PostgreSQL. Streamlit is a UI-only container and sends chat and dashboard requests to a private FastAPI service. FastAPI runs the LangGraph agent, calls the configured model provider and MCP, and streams chat replies using server-sent events. A separate MCP service owns booking operations and is the only application service that reads or writes equipment and reservation records. LangGraph conversation checkpoints are stored in separate PostgreSQL checkpoint tables.
 
 ## Requirements
 
@@ -18,7 +18,7 @@ A Python application built with **uv**, Streamlit, FastAPI, LangGraph, MCP, SQLA
    ```
 
    Generate secret values with `openssl rand -hex 32` and use distinct values for database passwords and `MCP_AUTH_TOKEN`.
-2. Edit `.env`. Set distinct strong passwords for the PostgreSQL administrator, MCP database role, and app/checkpoint role; make their URLs match; set `MCP_AUTH_TOKEN` and the API key for the provider selected by `MODEL_PROVIDER`. Use URL-safe alphanumeric database passwords or percent-encode reserved characters in connection URLs. LiteLLM connects to Anthropic, OpenAI, Groq, Gemini via Google AI Studio, or Ollama. The example uses Groq with `MODEL_PROVIDER=groq`, `MODEL_NAME=openai/gpt-oss-120b`, and `GROQ_API_KEY`.
+2. Edit `.env`. Set distinct strong passwords for the PostgreSQL administrator, MCP database role, and app/checkpoint role; make their URLs match; set `MCP_AUTH_TOKEN` and the API key for the provider selected by `MODEL_PROVIDER`. Use URL-safe alphanumeric database passwords or percent-encode reserved characters in connection URLs. LiteLLM connects to Anthropic, OpenAI, Groq, Gemini via Google AI Studio, or Ollama. The example uses Groq with `MODEL_PROVIDER=groq`, `MODEL_NAME=openai/gpt-oss-120b`, and `GROQ_API_KEY`. The UI has no user login; do not expose it publicly without adding authentication and authorization.
 3. Start the services:
 
    ```sh
@@ -37,16 +37,27 @@ Create `.env` as above, but use `localhost` for database and MCP hostnames. Star
 ```sh
 uv sync
 uv run python scripts/bootstrap_db.py
+```
+
+Run each service in its own terminal. Start the MCP server:
+
+```sh
 uv run python -m equipment_assistant.mcp_server
 ```
 
-In another terminal, run Streamlit:
+Start the FastAPI chat API:
+
+```sh
+uv run uvicorn equipment_assistant.api:app --host 127.0.0.1 --port 8001
+```
+
+Then start Streamlit:
 
 ```sh
 uv run streamlit run src/equipment_assistant/app.py
 ```
 
-Add the small demonstration inventory from a third terminal:
+After the services are running, add the small demonstration inventory:
 
 ```sh
 uv run python scripts/seed_equipment.py
@@ -58,7 +69,7 @@ With Compose, run it using the migration administrator credentials:
 docker compose run --rm migrate uv run python scripts/seed_equipment.py
 ```
 
-The MCP service listens on port 8000, the FastAPI chat API on port 8001, and the Streamlit app on port 8501. Streamlit and the MCP service stay private to the Compose network. The FastAPI docs are available locally at [http://localhost:8081/docs](http://localhost:8081/docs); the API port is bound to localhost only. Streamlit sends chat requests to FastAPI, which streams model text back over SSE. MCP calls use the bearer token configured in `MCP_AUTH_TOKEN`.
+The MCP service listens on port 8000, the FastAPI chat API on port 8001, and the Streamlit app on port 8501. MCP stays private to the Compose network. The FastAPI docs are available locally at [http://localhost:8081/docs](http://localhost:8081/docs); its host port is bound to localhost only. Streamlit sends chat requests to FastAPI, which streams model text back over SSE. MCP calls use the bearer token configured in `MCP_AUTH_TOKEN`.
 
 For local database inspection with a tool such as DBeaver, PostgreSQL is bound to `127.0.0.1:5433` on the host and remains on port `5432` inside Compose.
 
@@ -90,4 +101,15 @@ The dashboard reads through the MCP list tools. No LLM prompt or chat history is
 
 See [operations and deployment](docs/operations.md) for conversation cleanup, privacy, access control, and database change guidance.
 
-For a step-by-step free VM deployment with Oracle Cloud, DuckDNS, Docker Compose, and HTTPS, see [the free deployment guide](docs/free-deployment.md).
+For the AWS EC2 deployment guide (Docker Compose, DuckDNS, Nginx, and HTTPS), see [the AWS deployment guide](docs/free-deployment.md). AWS Free Tier eligibility and credits depend on account age and usage; this is not a guaranteed permanently free host.
+
+## Documentation
+
+- [README](README.md) — project overview, setup, model configuration, and MCP tools.
+- [Implementation plan](implementation-plan.md) — index to the design and delivery documents.
+- [Environment configuration](docs/environment-configuration.md) — `.env` variables, database URLs, provider keys, and Compose/local networking.
+- [Architecture](docs/architecture.md) — system components, request flow, and conversation memory.
+- [Booking design](docs/booking-design.md) — reservation rules, data model, and MCP tool behavior.
+- [Delivery plan](docs/delivery-plan.md) — repository structure, implemented capabilities, and deployment considerations.
+- [Operations](docs/operations.md) — privacy, logging, access control, and database changes.
+- [AWS deployment guide](docs/free-deployment.md) — EC2, Docker Compose, DuckDNS, Nginx, HTTPS, and reservation smoke tests.

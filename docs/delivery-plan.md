@@ -1,77 +1,55 @@
-# Delivery plan
+# Delivery and repository guide
 
-## 8. Repository structure
+This document describes the implementation currently present in the repository and the remaining considerations for a hosted deployment.
+
+## Repository structure
 
 ```text
 src/equipment_assistant/
-├── agent/                 # LangGraph workflow, model, and checkpoint access
+├── agent/                 # LangGraph workflow, model selection, and checkpoint access
 ├── booking/               # Validation and reservation read/write operations
-├── mcp_server/            # MCP tool registration and HTTP authentication
-├── ui/                    # Streamlit authentication, chat, and dashboard
+├── mcp_server/            # MCP tool registration and bearer-token authentication
+├── ui/                    # Streamlit chat, dashboard, and signed conversation links
+├── api.py                 # FastAPI chat, history, and dashboard endpoints
 ├── app.py                 # Streamlit entry point
 ├── config.py              # Environment-backed settings
 ├── db.py                  # SQLAlchemy engines and session scopes
-└── models.py              # Equipment, reservation, and thread models
-migrations/                # Database schema revisions
-scripts/                   # Bootstrap, seed, and optional manual cleanup commands
-docs/                      # Architecture, booking, operations, and delivery notes
+└── models.py              # Equipment, reservation, and conversation metadata
+migrations/                # Alembic schema revisions
+scripts/                   # Database bootstrap and demo inventory seeding
+docs/                      # Architecture, booking, operations, and deployment guides
 ```
 
-Keep the MCP server, service, and persistence layers independent of Streamlit so booking rules are centralized and the UI does not issue ad hoc writes.
+## Runtime services
 
-## 9. Dashboard and interface scope
+`docker-compose.yml` starts PostgreSQL, the migration/bootstrap job, the MCP server, the FastAPI service, and Streamlit. PostgreSQL stores equipment, reservations, conversation metadata, and separate LangGraph checkpoint tables. The MCP service owns booking database access. FastAPI hosts the LangGraph workflow, accesses checkpoint storage, calls MCP, and streams chat output to Streamlit as server-sent events. Streamlit sends chat and dashboard requests to FastAPI.
 
-- Chat interface with conversation history for the current session.
-- Equipment list with search/filter and active status.
-- Reservation table with equipment, requester, time, and status.
-- Date/time and status filters for reservations.
-- Clear confirmation and error messages for every write operation.
-- Use pagination or bounded queries if the data set grows.
-- Do not expose database credentials, API keys, stack traces, or unnecessary personal details in the UI.
+The Compose network keeps MCP private. FastAPI is published only on host loopback at `127.0.0.1:8081`, PostgreSQL at `127.0.0.1:5433`, while Streamlit is published on `8501` for local use. For internet hosting, bind Streamlit to `127.0.0.1:8501:8501` and put a TLS reverse proxy in front of it. Do not open database, MCP, or API ports to the internet.
 
-## 10. Implementation phases and deliverables
+## Implemented capabilities
 
-1. **Project setup:** Create the Python environment, dependency lists, separate app/server configuration examples, ignore rules, Streamlit and MCP server skeletons, Dockerfiles, and Docker Compose configuration.
-2. **Database foundation:** Define models and migrations for the MCP server; provide a small, clearly identified seed dataset for local demonstration.
-3. **Booking service:** Implement availability, create, retrieve, modify, and cancel operations inside the MCP server with validation and transaction-safe conflict prevention.
-4. **MCP server:** Register typed reservation and read-only dashboard tools; implement local and hosted connection configuration and return structured results/errors.
-5. **LLM and MCP client:** Connect Streamlit to a FastAPI chat API using HTTP and SSE, make MCP tool definitions available to the LLM, forward tool calls, and support clarification and explicit confirmations.
-6. **Streamlit UI:** Build the chat experience and equipment/reservation dashboard using only the FastAPI backend.
-7. **Container operation:** Use Docker Compose to start Streamlit, FastAPI, the MCP server, and PostgreSQL. Add health checks and service dependencies; persist PostgreSQL data in a named volume; initialize the LangGraph checkpointer tables; keep secrets in environment configuration and out of images/source control.
-8. **Verification:** Run the full stack through Docker Compose. Exercise normal flows, invalid inputs, adjacent intervals, overlapping requests, simultaneous booking attempts, modification conflicts, and cancellation behavior. Confirm writes and reads against the database.
-9. **Documentation and delivery:** Write Docker-based setup for all services, environment configuration, schema/seed instructions, usage examples, and deployment steps in the README. Deploy the app, MCP server, and database; configure secrets safely; publish the source repository and URL.
+- Check availability and create, retrieve, modify, or cancel reservations through MCP tools.
+- Require an explicit LangGraph approval step before reservation writes.
+- Require timezone-aware ISO 8601 timestamps and normalize booking times to UTC.
+- Enforce non-overlapping active reservation intervals in PostgreSQL; adjacent half-open intervals are allowed.
+- List equipment and reservations for the Streamlit dashboard with bounded pagination and filters.
+- Persist agent conversation checkpoints in PostgreSQL and initialize them through the one-shot bootstrap service.
+- Configure Anthropic, OpenAI, Groq, Gemini, or Ollama through environment settings.
+- Seed a small demo inventory with `scripts/seed_equipment.py`.
 
-## 11. Completion checklist
+## Local development
 
-- [ ] Availability uses current database records.
-- [ ] MCP server runs separately and exposes the reservation and dashboard tools.
-- [ ] FastAPI connects to the MCP server as a client; reservation writes go through MCP tools.
-- [ ] Docker Compose runs Streamlit, FastAPI, MCP server, and PostgreSQL as separate containers; database data persists across restarts.
-- [ ] LangGraph conversation checkpoints persist in PostgreSQL tables separate from equipment and reservation records; conversation IDs are scoped safely and a retention policy is defined.
-- [ ] Create, retrieve, modify, and cancel operate on persisted reservations.
-- [ ] Overlapping active reservations for one item cannot be created, including concurrent attempts.
-- [ ] Cancelled reservations do not block availability and remain in history.
-- [ ] Ambiguous inputs trigger clarification; changes are confirmed before execution.
-- [ ] Dashboard shows equipment and reservation details from the database.
-- [ ] README explains local setup and use; no secrets are committed.
-- [ ] Public application URL and GitHub repository are ready by the assignment deadline: **13 December 2026, 7:30 PM IST**.
+Use Python 3.12 or 3.13, uv, and PostgreSQL. Copy `.env.example` to `.env`, changing database URLs to `localhost` and supplying a supported model credential. Run `uv sync`, start PostgreSQL, and run `uv run python scripts/bootstrap_db.py`. Start the MCP server, FastAPI (`uv run uvicorn equipment_assistant.api:app --host 127.0.0.1 --port 8001`), and Streamlit (`uv run streamlit run src/equipment_assistant/app.py`) in separate terminals. The optional demo dataset is loaded with `uv run python scripts/seed_equipment.py`.
 
-## 12. Decisions to confirm during implementation
+For the containerized quick start and AWS deployment, see the [README](../README.md) and [AWS EC2 deployment guide](free-deployment.md).
 
-- Production container host and networking for Streamlit, MCP server, and PostgreSQL, based on available accounts/credentials.
-- Whether users authenticate, and who may view, change, or cancel a reservation.
-- Requester fields and the displayed time zone.
-- Whether an admin workflow is needed to add/edit equipment and seed initial inventory.
-- Any organization-specific reservation policies beyond overlap prevention.
+## Access and hosting limits
 
-The current implementation supplies a shared-password access gate and requester-name checks as a single-organization baseline. Replace these with the chosen identity and authorization model before exposing reservations to multiple unrelated users or the public internet.
+The Streamlit UI has no end-user login. MCP calls are protected by a shared bearer token between services, and reservation retrieval, modification, and cancellation check a requester name; neither provides user-level authorization. Signed conversation links allow browser reloads to resume a conversation and should be treated as private. Before using this application with unrelated users or sensitive reservation data, add end-user authentication and authorization, scope dashboard results and conversation threads by identity, and define retention and deletion procedures. See [operations](operations.md) for database and logging guidance.
 
-## MCP connection and deployment
+## Remaining deployment work
 
-- Run the MCP server independently from FastAPI. Docker Compose starts each in its own container; the FastAPI and MCP containers communicate over a private Compose network using Streamable HTTP.
-- For separate hosted services, expose the MCP server over a supported network transport such as Streamable HTTP, protect it with authentication, and restrict network access where the platform permits.
-- FastAPI hosts the LangGraph workflow and is the only application backend that calls model or MCP services. Streamlit sends chat and dashboard requests over HTTP and receives assistant text over SSE.
-- Keep the MCP server's database URL and any authentication secrets in server-side environment configuration. Do not put database credentials in Streamlit browser code or commit them.
-- Dashboard reads should go through FastAPI and read-only MCP tools; keep database writes and booking rules inside the MCP server.
-- Document how to run both services locally and how to configure their separate deployment settings.
-
+- Configure TLS at the public ingress and decide on stable conversation-signing secret management if conversation links must survive app restarts.
+- Set up off-instance database backups, monitoring, log retention, and a restore procedure.
+- Define who may view equipment and reservation data, and implement per-user or per-organization access controls if required.
+- Monitor AWS Free Tier eligibility, credits, and resource charges; EC2 hosting and model-provider usage are not guaranteed to remain free.

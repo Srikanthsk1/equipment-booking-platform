@@ -2,7 +2,7 @@
 
 ## Implementation Plan
 
-This document records the implementation design and delivery checklist. The repository now contains the first runnable implementation; full-stack runtime verification, identity-provider integration, and hosted deployment remain to be completed.
+This document describes the current application architecture and booking flows. The repository contains a runnable Compose stack; identity-provider integration and production hardening remain deployment considerations.
 
 ## 1. Project goal
 
@@ -19,7 +19,7 @@ Build a Streamlit application where a user can use natural language to check equ
 - **MCP server:** A separate Python MCP server process/service that exposes the equipment and reservation tools. The FastAPI backend acts as its MCP client; the server owns booking logic and database access.
 - **Containers:** Docker Compose with separate containers for Streamlit, the FastAPI chat API, the MCP server, and PostgreSQL.
 - **Configuration:** Environment variables loaded locally from `.env`; never commit secrets.
-- **Deployment:** A public Streamlit-compatible host plus a managed PostgreSQL database. Select the exact providers during implementation based on available credentials and deployment constraints.
+- **Deployment:** Docker Compose provides a self-contained stack for local development and a single-host deployment. The AWS EC2 deployment guide describes a small demo setup; the Compose database is local to the host rather than a managed PostgreSQL service.
 
 LangGraph is the agent orchestration framework in this design: it manages the conversation workflow and routes model-proposed actions to MCP tools. Keep the graph bounded to the equipment assistant's workflow—clarify missing booking details, request confirmation for writes, execute the MCP operation, and present its result. The model provider remains a separate configuration choice.
 

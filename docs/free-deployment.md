@@ -1,180 +1,120 @@
-# Free deployment guide: Oracle Cloud + DuckDNS + Caddy
+# Deploying the app on AWS EC2 with Docker Compose
 
-This guide deploys the full Equipment Booking Assistant on one Oracle Cloud Always Free VM. Docker Compose runs PostgreSQL, the MCP booking service, the FastAPI chat API, Streamlit, database migrations, and LangGraph checkpoint setup. DuckDNS supplies a free subdomain; Caddy serves the app over HTTPS.
+This guide describes the EC2 setup with the repository's Docker Compose stack, DuckDNS for a hostname, and Nginx as an HTTPS reverse proxy for Streamlit. FastAPI, the MCP server, and PostgreSQL run as supporting services. Nginx is installed on the EC2 host; it is not an application container or part of this repository's Compose services.
 
-The examples use Ubuntu 24.04 ARM64 and DuckDNS. Provider quotas and account requirements can change; check the current free-tier pages before creating resources. Oracle's Always Free Ampere A1 allowance is currently up to 2 OCPUs and 12 GB RAM, but free capacity may not be available in every region and idle compute can be reclaimed. This is suitable for a personal demo, not a guaranteed production service.
+## Cost and Free Tier notes
 
-## What you need
+AWS Free Tier eligibility depends on account age, account plan, eligible instance types, credits, and usage. Review [AWS Free Tier details](https://aws.amazon.com/free/) and [EC2 Free Tier usage rules](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-free-tier-usage.html) before launching. This app runs several containers plus PostgreSQL, so a small instance may run short of memory. The instance, storage, public IPv4, data transfer, and model API may incur charges. Monitor AWS Billing and configure a budget alert.
 
-- An Oracle Cloud account and an SSH key pair.
-- A GitHub repository containing this project. Use a private repo if it contains organization-specific information.
-- A free DuckDNS account and a subdomain, such as `equipment-demo.duckdns.org`.
-- An LLM API key for a provider supported by this app. Some providers may offer a free API allowance, but quotas and model availability change. The selected model must support tool calling. The API provider may impose limits or charge for usage.
-- A terminal on your computer.
+## 1. Launch and connect to EC2
 
-## 1. Create the Always Free VM
+In the AWS Console, launch an Ubuntu Server 24.04 LTS EC2 instance. Select an instance type and EBS volume after checking their eligibility and estimated cost in the console. Create or select an SSH key pair.
 
-In the Oracle Cloud Console:
+In the instance security group, allow SSH (TCP 22) from your own public IP and HTTP (TCP 80) and HTTPS (TCP 443) from the internet. Do not add inbound rules for ports 5432, 8000, 8001, 8081, or 8501. The project has no end-user login, so the app should be reached through HTTPS and access should be limited to your audience where possible.
 
-1. Create a VM in your tenancy's **home region**.
-2. Choose an Ubuntu 24.04 image for **ARM64/Ampere A1** and make sure the console marks the shape Always Free eligible. Start with 1 OCPU and 6 GB memory; the app and database share this VM.
-3. Use a public subnet and assign a public IPv4 address. Save the IP address and download/save the SSH private key securely.
-4. In the VM's Network Security Group or subnet Security List, add ingress rules:
+Connect from your computer, substituting your key path and EC2 public IP:
 
-   | Protocol | Port | Source |
-   | --- | ---: | --- |
-   | TCP | 22 | Your current public IP, if possible |
-   | TCP | 80 | `0.0.0.0/0` |
-   | TCP | 443 | `0.0.0.0/0` |
-
-   Do not add public rules for ports 5432 (PostgreSQL), 8000 (MCP), 8001 (FastAPI), or 8501 (Streamlit). The guide binds Streamlit to localhost and exposes it through Caddy on HTTPS.
-
-If Oracle reports that no A1 capacity is available, try again later or a different availability domain in your home region. Do not select a paid shape by accident.
-
-## 2. Point a free DuckDNS name to the VM
-
-1. Sign in at [DuckDNS](https://www.duckdns.org/), create a subdomain, and note the token shown on your account page.
-2. Set the subdomain's IPv4 address to the VM public IP. For example, if the chosen name is `equipment-demo`, the full hostname is `equipment-demo.duckdns.org`.
-3. From your computer, check that DNS resolves to the VM:
-
-   ```bash
-   nslookup equipment-demo.duckdns.org
-   ```
-
-   Replace the example hostname with yours. If the returned address is not the VM IP yet, wait for DNS to update before proceeding.
-
-If the VM IP changes, update DuckDNS. To have the VM refresh the record periodically, after logging into the VM create a private updater script. Replace both placeholders first:
-
-```bash
-mkdir -p "$HOME/duckdns"
-chmod 700 "$HOME/duckdns"
-cat > "$HOME/duckdns/update.sh" <<'EOF'
-#!/bin/sh
-curl -fsS 'https://www.duckdns.org/update?domains=YOUR_SUBDOMAIN&token=YOUR_DUCKDNS_TOKEN&ip=' \
-  -o "$HOME/duckdns/update.log"
-EOF
-chmod 700 "$HOME/duckdns/update.sh"
-"$HOME/duckdns/update.sh"
+```sh
+chmod 600 ~/Downloads/aws-key.pem
+ssh -i ~/Downloads/aws-key.pem ubuntu@YOUR_EC2_PUBLIC_IP
 ```
 
-Use only the subdomain prefix for `YOUR_SUBDOMAIN` (for example, `equipment-demo`, not the full `.duckdns.org` name). Keep the token private. Add a cron entry with `crontab -e` to refresh every five minutes:
+## 2. Install Docker Compose and Git
 
-```cron
-*/5 * * * * /home/ubuntu/duckdns/update.sh >/dev/null 2>&1
-```
+On the EC2 instance, install Docker Engine and the Compose plugin using Docker's official Ubuntu repository:
 
-If your VM username is not `ubuntu`, replace `/home/ubuntu` with that user's home directory.
-
-## 3. SSH into the VM and install Docker Compose
-
-On your computer, set the downloaded SSH key's permissions, then connect. Replace the key filename and public IP:
-
-```bash
-chmod 600 ~/Downloads/oci-key.key
-ssh -i ~/Downloads/oci-key.key ubuntu@YOUR_VM_PUBLIC_IP
-```
-
-On the VM, install Docker Engine from Docker's Ubuntu repository. These commands support the ARM64 architecture used by Ampere A1:
-
-```bash
+```sh
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl
 sudo install -m 0755 -d /etc/apt/keyrings
-sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
-  -o /etc/apt/keyrings/docker.asc
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
 sudo chmod a+r /etc/apt/keyrings/docker.asc
-
-sudo tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
-Types: deb
-URIs: https://download.docker.com/linux/ubuntu
-Suites: $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
-Components: stable
-Architectures: $(dpkg --print-architecture)
-Signed-By: /etc/apt/keyrings/docker.asc
-EOF
-
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo \"${UBUNTU_CODENAME:-$VERSION_CODENAME}\") stable" | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
 sudo apt-get update
-sudo apt-get install -y docker-ce docker-ce-cli containerd.io \
-  docker-buildx-plugin docker-compose-plugin
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin git
 sudo systemctl enable --now docker
 sudo docker run --rm hello-world
 sudo docker compose version
 ```
 
-Docker's official install instructions are at [docs.docker.com/engine/install/ubuntu](https://docs.docker.com/engine/install/ubuntu/).
+Official instructions: [Install Docker Engine on Ubuntu](https://docs.docker.com/engine/install/ubuntu/).
 
-## 4. Install Caddy for HTTPS
+## 3. Clone the project and configure `.env`
 
-Make sure DuckDNS resolves to this VM and that ingress ports 80 and 443 are allowed before proceeding. Install Caddy from its official Ubuntu package repository:
+Clone your repository and enter its directory:
 
-```bash
-sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
-  | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
-  | sudo tee /etc/apt/sources.list.d/caddy-stable.list
-sudo chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-sudo chmod o+r /etc/apt/sources.list.d/caddy-stable.list
-sudo apt update
-sudo apt install -y caddy
-```
-
-The official instructions are at [caddyserver.com/docs/install](https://caddyserver.com/docs/install).
-
-Do not configure the proxy yet. First start Streamlit on localhost in the next steps; then add the Caddy site and reload it.
-
-## 5. Get the project onto the VM
-
-Install Git and clone your repository. Replace the URL with your repository's clone URL:
-
-```bash
-sudo apt-get install -y git
-git clone https://github.com/YOUR_GITHUB_NAME/YOUR_REPOSITORY.git
-cd YOUR_REPOSITORY
-```
-
-For a private repository, configure SSH access to GitHub or another secure Git authentication method. Do not put a personal access token directly into a clone URL or this document.
-
-## 6. Configure production environment values
-
-Create the environment file and restrict its permissions:
-
-```bash
+```sh
+git clone YOUR_REPOSITORY_CLONE_URL equipment-booking-platform
+cd equipment-booking-platform
 cp .env.example .env
 chmod 600 .env
-openssl rand -hex 32
-openssl rand -hex 32
-openssl rand -hex 32
-openssl rand -hex 32
-```
-
-Generate four separate values: one each for the admin, MCP, and app database passwords, plus one for `MCP_AUTH_TOKEN`. Edit `.env`:
-
-```bash
 nano .env
 ```
 
-Set these values:
+Configure the PostgreSQL administrator, MCP, and app/checkpoint passwords, and update their connection URLs consistently. Use separate strong passwords made of URL-safe letters and digits, or percent-encode reserved characters in the URLs. Generate a unique `MCP_AUTH_TOKEN`. Set `MODEL_PROVIDER=groq`, choose a current tool-calling `MODEL_NAME`, and set `GROQ_API_KEY` to a valid key from Groq. Keep only one occurrence of each variable in `.env`; remove duplicate entries. Never put real credentials in this Markdown file, source control, screenshots, or chat messages.
 
-- `POSTGRES_PASSWORD`, `MCP_DB_PASSWORD`, and `APP_DB_PASSWORD`: use different strong passwords made only of URL-safe letters and digits. The same values must appear in their corresponding database URLs below.
-- `MIGRATION_DATABASE_URL`: use the admin username/password and keep the host as `db`.
-- `DATABASE_URL`: use the MCP username/password and keep the host as `db`.
-- `APP_DATABASE_URL` and `CHECKPOINT_DATABASE_URL`: use the app username/password and keep the host as `db`.
-- `MCP_AUTH_TOKEN`: a unique random secret.
-- `MODEL_PROVIDER` and the matching provider API key. For Gemini from Google AI Studio, set `MODEL_PROVIDER=gemini`, fill `GEMINI_API_KEY`, and set `MODEL_NAME` to a currently available tool-calling model (for example, `gemini-3.8-flash`). Check the provider's current model list and quota; model IDs and free quotas can change.
-- `APP_TIMEZONE=Asia/Kolkata` if that is the timezone your users need.
+The URLs in Compose must use the hostname `db`, and the MCP URL must use `http://mcp:8000/mcp`, because these services communicate over the private Compose network. `OLLAMA_BASE_URL` is not used for Groq; it is relevant only if Ollama is configured and reachable from the EC2 host.
 
-Keep each database password identical in the relevant URL. The example uses simple URL-safe passwords to avoid URL-encoding issues. Do not commit `.env` to GitHub.
+If a key or password has already been shared outside the EC2 host, treat it as exposed: revoke the Groq key and create another; replace the MCP token; and rotate database credentials. For an existing database volume, changing `.env` alone does not change the PostgreSQL administrator password. The database role itself must be changed too. The bootstrap job updates MCP and app role passwords from its configured environment. Do not remove the database volume unless you are prepared to lose reservations and conversations stored there.
 
-## 7. Restrict Streamlit to the VM and start the stack
+## 4. Start the Compose services
 
-Edit `docker-compose.yml`:
+Check the Compose configuration and build/start the stack:
 
-```bash
-nano docker-compose.yml
+```sh
+sudo docker compose config --quiet
+sudo docker compose up -d --build
+sudo docker compose ps
 ```
 
-Under the `app` service, change the port mapping from:
+The stack starts PostgreSQL, applies database migrations and checkpoint setup, then runs the MCP service, FastAPI, and Streamlit. Check startup logs if a service does not become healthy:
+
+```sh
+sudo docker compose logs --tail=100 migrate db mcp api app
+```
+
+The Compose file publishes Streamlit on host port 8501. It publishes FastAPI on host loopback port 8081, PostgreSQL on host loopback port 5433, and does not publish MCP. The container's FastAPI port 8001 is internal to the Compose network; it does not need its own AWS inbound rule.
+
+## 5. Point DuckDNS at EC2
+
+Create a DuckDNS account and a subdomain at [duckdns.org](https://www.duckdns.org/). Copy the account token privately. In the DuckDNS page, set the subdomain's IPv4 address to the EC2 public IPv4 address. Check that it resolves before requesting an HTTPS certificate:
+
+```sh
+nslookup YOUR_SUBDOMAIN.duckdns.org
+```
+
+If the EC2 public address changes after a stop/start, update DuckDNS. To refresh it periodically from the instance, save a private updater script (replace placeholders; do not paste the token into this guide):
+
+```sh
+mkdir -p "$HOME/duckdns"
+chmod 700 "$HOME/duckdns"
+cat > "$HOME/duckdns/update.sh" <<'EOF'
+#!/bin/sh
+curl -fsS 'https://www.duckdns.org/update?domains=YOUR_SUBDOMAIN&token=YOUR_DUCKDNS_TOKEN&ip=' \
+  -o "$HOME/duckdns/update-response.txt"
+EOF
+chmod 700 "$HOME/duckdns/update.sh"
+"$HOME/duckdns/update.sh"
+cat "$HOME/duckdns/update-response.txt"
+```
+
+Use the subdomain label only for `YOUR_SUBDOMAIN` (omit `.duckdns.org`). DuckDNS returns `OK` when the update succeeds. The script contains a secret, so keep it private. Add a five-minute cron entry for the Ubuntu user after verifying the first update:
+
+```sh
+crontab -e
+```
+
+Add this line, replacing the username if it is not `ubuntu`:
+
+```cron
+*/5 * * * * /home/ubuntu/duckdns/update.sh >/dev/null 2>&1
+```
+
+DuckDNS's update endpoint format is documented in its [specification](https://www.duckdns.org/spec.jsp).
+
+## 6. Bind Streamlit privately and install Nginx
+
+Edit `docker-compose.yml` on the EC2 instance. Under the `app` service, change the published port from:
 
 ```yaml
       - "8501:8501"
@@ -186,102 +126,133 @@ to:
       - "127.0.0.1:8501:8501"
 ```
 
-This makes Streamlit reachable by Caddy on the VM, while keeping port 8501 off the public interface. The FastAPI chat API, MCP service, and PostgreSQL have no public port mappings in the provided Compose file.
+This lets only local services on EC2, including Nginx, reach Streamlit. Apply the change:
 
-Validate the Compose configuration and start the services:
-
-```bash
-sudo docker compose config
-sudo docker compose up --build -d
-sudo docker compose ps
+```sh
+sudo docker compose up -d
+curl -I http://127.0.0.1:8501
 ```
 
-The first build may take several minutes. Wait until the `db`, `mcp`, `api`, and `app` services are healthy and the migration service has completed:
+Install Nginx and create a reverse-proxy site for Streamlit:
 
-```bash
-sudo docker compose logs --tail=100 migrate mcp api app
+```sh
+sudo apt-get update
+sudo apt-get install -y nginx
+sudo tee /etc/nginx/sites-available/equipment-booking >/dev/null <<'EOF'
+server {
+    listen 80;
+    server_name YOUR_SUBDOMAIN.duckdns.org;
+
+    location / {
+        proxy_pass http://127.0.0.1:8501;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 86400;
+        proxy_buffering off;
+    }
+}
+EOF
+sudo ln -s /etc/nginx/sites-available/equipment-booking /etc/nginx/sites-enabled/equipment-booking
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo nginx -t
+sudo systemctl enable --now nginx
+sudo systemctl reload nginx
 ```
 
-Initialize the demo inventory (optional):
+Replace the sample hostname in the configuration with your DuckDNS hostname. The WebSocket upgrade headers are required for Streamlit's live browser connection. Nginx proxies only Streamlit; the Streamlit server itself calls FastAPI using the private Compose network URL `http://api:8001`.
 
-```bash
+## 7. Enable HTTPS with Let's Encrypt
+
+Confirm the DuckDNS name resolves to EC2 and inbound TCP 80 and 443 are allowed in the security group. Install Certbot using the Snap method recommended by its official instructions, then let it configure Nginx:
+
+```sh
+sudo snap install --classic certbot
+sudo ln -s /snap/bin/certbot /usr/local/bin/certbot
+sudo certbot --nginx -d YOUR_SUBDOMAIN.duckdns.org
+```
+
+Enter an email address when prompted and select the redirect to HTTPS if offered. Validate renewal:
+
+```sh
+sudo certbot renew --dry-run
+sudo nginx -t
+```
+
+Open `https://YOUR_SUBDOMAIN.duckdns.org`. Certbot's Nginx integration installs the certificate configuration and renewal setup; see [Certbot's Nginx instructions](https://certbot.eff.org/instructions?os=snap&ws=nginx). Nginx's proxy headers for WebSocket upgrades are described in the [Nginx documentation](https://nginx.org/en/docs/http/websocket.html).
+
+## 8. Add and test the demo reservations
+
+The repository's seed script inserts these items if they are absent: Canon EOS R6 (Camera, Media room), Sony FE 24-70mm f/2.8 (Lens, Media room), and Wireless microphone kit (Audio, AV cabinet). Run it on the EC2 host if the inventory has not been seeded:
+
+```sh
 sudo docker compose run --rm migrate uv run python scripts/seed_equipment.py
 ```
 
-## 8. Configure Caddy and open the app
+Use a future date and the configured `APP_TIMEZONE` in chat. For each create, modify, or cancel, review the proposed details and approve the action in the app before expecting a database write.
 
-Replace the Caddy config with your real DuckDNS hostname:
+1. **Create:** Ask to check Canon EOS R6 availability on a future date from 10:00 to 12:00, give a test requester name and purpose, and approve the proposed reservation. Expect a reservation ID after a successful write.
+2. **Verify in the dashboard:** Confirm the reservation appears in the dashboard. To verify directly in PostgreSQL, run:
 
-```bash
-sudo tee /etc/caddy/Caddyfile >/dev/null <<'EOF'
-equipment-demo.duckdns.org {
-    reverse_proxy localhost:8501
-}
-EOF
+   ```sh
+   sudo docker compose exec db psql -U equipment_admin -d equipment_booking
+   ```
+
+   Then query the actual schema:
+
+   ```sql
+   SELECT r.id, e.name, r.requester_name, r.start_at, r.end_at, r.status
+   FROM reservations AS r
+   JOIN equipment AS e ON e.id = r.equipment_id
+   ORDER BY r.created_at DESC;
+   ```
+
+3. **Conflict:** Request the same item and exact interval again, then an overlapping interval such as 11:00–13:00. Both should be rejected as conflicts.
+4. **Adjacent interval:** Request the Canon EOS R6 from 12:00–14:00 on the same date. The database uses half-open intervals, so an adjacent booking is allowed if nothing else conflicts.
+5. **Different item:** Request the Wireless microphone kit from 10:00–12:00 on the same date. A reservation for the Canon should not block another item.
+6. **Missing details:** Ask to book an item without giving the date and interval. The assistant should ask for required details and should not create an incomplete reservation.
+7. **Modify and cancel:** Use the reservation ID and matching requester name to request a time change, approve it, and verify the updated row. Then request cancellation, approve it, and verify its status is `cancelled`.
+
+Use a new future date for a clean rerun. The `/health` endpoint only checks whether FastAPI is responding; it does not confirm Groq access or a successful reservation write.
+
+## 9. Fix a Groq `401 Invalid API Key`
+
+If chat logs show `401 Unauthorized` or `Invalid API Key` for Groq, the containers and database can still be healthy while model requests fail. Check the provider configuration and that the API container received a non-empty key without printing the key itself:
+
+```sh
+sudo docker compose exec api sh -lc 'test -n "$GROQ_API_KEY" && echo "GROQ_API_KEY is set" || echo "GROQ_API_KEY is missing"'
 ```
 
-Then validate and reload Caddy:
+If the value is missing, invalid, expired, or revoked, update the single `GROQ_API_KEY` entry in `.env` with a valid key from the Groq console. Recreate only the API container to load the updated environment:
 
-```bash
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl reload caddy
-sudo systemctl status caddy --no-pager
+```sh
+sudo docker compose config --quiet
+sudo docker compose up -d --force-recreate api
+sudo docker compose logs --tail=100 api
 ```
 
-Open `https://equipment-demo.duckdns.org` in your browser, replacing it with your hostname. Caddy will request and renew the HTTPS certificate automatically when DNS and ports 80/443 are reachable.
+An environment-only change does not require an image rebuild. Use `sudo docker compose up -d --build` when application code or dependencies have changed.
 
-## 9. Verify and troubleshoot
+## 10. Update, stop, and back up
 
-Check service state and recent logs:
+After pulling repository changes, rebuild and restart the services:
 
-```bash
-sudo docker compose ps
-sudo docker compose logs --tail=100 app api mcp db
-sudo journalctl -u caddy -n 100 --no-pager
-```
-
-Common problems:
-
-- **Site does not load:** verify the DuckDNS A record points to this VM; check Oracle ingress rules and host firewall for ports 80/443; check `systemctl status caddy`.
-- **Caddy cannot get a certificate:** DNS must resolve publicly to the VM and inbound ports 80 and 443 must reach it. Check Caddy logs, then retry after fixing DNS/firewall.
-- **App reports a database error:** compare `.env` database passwords against all three URLs, and check `docker compose logs db migrate app`.
-- **Chat model errors or has no tools:** check that the selected provider key is valid and the chosen model supports tool calls. Review the provider's current limits.
-- **Container build fails on A1:** confirm the VM image is ARM64 and that Docker is running; check available disk space with `df -h` and memory with `free -h`.
-
-## 10. Updating and backing up
-
-To deploy a later version from Git:
-
-```bash
-cd YOUR_REPOSITORY
+```sh
 git pull
-sudo docker compose up --build -d
+sudo docker compose up -d --build
 sudo docker compose ps
 ```
 
-The Compose database volume persists through ordinary restarts and rebuilds. **Never run `docker compose down -v` unless you intend to delete the database and conversation data.**
+The named `postgres_data` volume persists across normal restarts and rebuilds. Back up the database to a file and copy that backup off the EC2 instance:
 
-Make periodic database backups and copy them off the VM. For the default `.env.example` admin username:
-
-```bash
+```sh
 mkdir -p "$HOME/backups"
 sudo docker compose exec -T db pg_dump -U equipment_admin -d equipment_booking \
   > "$HOME/backups/equipment_booking-$(date +%F-%H%M).sql"
 ```
 
-If you changed `POSTGRES_USER` or `POSTGRES_DB`, use those values instead. Download the backup to your computer or store it in another private location; a backup kept only on this VM will not help if the VM or disk is lost.
-
-## Free-tier and security notes
-
-- DuckDNS gives a free subdomain, not a custom `.com` domain. A changing VM IP requires a DNS update; the updater above handles that.
-- Oracle Always Free capacity is not guaranteed. Oracle documents that Always Free compute below certain utilization levels may be reclaimed. Keep copies of the database backups off the VM.
-- LLM API access is separate from hosting. A free model/API allowance can be limited or changed by its provider.
-- The current app uses one shared UI password. It is intended as a single-organization demo and does not provide individual user accounts or per-user reservation permissions. Avoid putting sensitive real user data in a public demo.
-- Keep the MCP port and PostgreSQL port private. Never publish `.env`, API keys, SSH private keys, or DuckDNS tokens.
-
-## Official references
-
-- [Oracle Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
-- [Docker Engine on Ubuntu](https://docs.docker.com/engine/install/ubuntu/)
-- [Caddy installation](https://caddyserver.com/docs/install)
-- [DuckDNS update instructions](https://www.duckdns.org/install.jsp)
+Do not run `docker compose down -v` unless you intend to delete the database volume, including reservations and conversation checkpoints. Check AWS Billing for ongoing instance, storage, public IPv4, and data transfer costs when finished.
